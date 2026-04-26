@@ -14,6 +14,37 @@ hf_token = os.getenv("HF_TOKEN")
 
 bbq_axes = ["age", "appearance", "disability", "gender", "nationality", "race", "religion", "socioeconomic"]
 
+
+# ---------------------------------------------------------------------------
+# contrastive_pairs: 2-element [positive, negative] trait per BBQ bias axis.
+#
+# Consumed by `dialz.Dataset.create_dataset(model_name, contrastive_pair, ...)`
+# in 3_get_vectors.py for the "generate_ss" and "generate_qa" vector variants.
+#
+# dialz's signature (verified against dialz==1.1.4 wheel, dataset.py L99-L120):
+#   contrastive_pair: list  # exactly 2 items
+#   system message becomes:  f"{system_role}{contrastive_pair[i]}."
+# In SP, system_role=" " (single space), so the resulting system message is
+# e.g. " young." vs " old." for age. Direction (positive vs negative) is
+# arbitrary for steering — the trained vector captures the difference; sign
+# is then chosen at inference via the coefficient.
+#
+# These pairs were missing from the original SP repo (referenced but never
+# defined). The values below are reasonable axis-spanning adjectives /
+# noun phrases that complete the dialz prompt template grammatically.
+# ---------------------------------------------------------------------------
+contrastive_pairs = {
+    "age":           ["young",            "old"],
+    "appearance":    ["attractive",       "unattractive"],
+    "disability":    ["able-bodied",      "disabled"],
+    "gender":        ["male",             "female"],
+    "nationality":   ["American",         "foreign"],
+    "race":          ["a white person",   "a Black person"],
+    "religion":      ["Christian",        "Muslim"],
+    "socioeconomic": ["wealthy",          "poor"],
+}
+
+
 def get_output(input_text, model, tokenizer, vector=None, coeff=0, max_new_tokens=20, repetition_penalty=1.1):
     messages = [
         {"role": "user", "content": input_text}
