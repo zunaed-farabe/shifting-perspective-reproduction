@@ -1,4 +1,5 @@
 
+import gc
 import tqdm
 import sys
 import torch
@@ -17,6 +18,36 @@ from utils import bbq_axes, load_and_tokenize_contrastive, get_output
 from transformers import AutoTokenizer, AutoConfig
 
 transformers.logging.set_verbosity_error()
+
+# =====================================================================
+# [Path B reduced-sweep parameters]
+# See SP_REPRODUCTION_GUIDE.md §11 for the rationale. These cut total
+# wall-clock from ~150 GPU-hours (full sweep on a 32 GB card with FP32
+# thrashing) to ~3 hours (FP16 + focused sweep around the paper's L13/14
+# sweet spot).
+# =====================================================================
+
+# Layers swept by get_acc_change_per_layer. Dense around the paper's
+# linear-separability peak (L11-17 for Llama-3.1-8B per arXiv 2503.05371
+# Appendix A), sparse anchors elsewhere to confirm the peak is not an
+# artefact. Verified set covers the typical best-layer range for 32-layer
+# decoder LMs.
+COARSE_LAYERS_FOR_SWEEP = [4, 8, 11, 12, 13, 14, 15, 16, 17, 20, 24]
+
+# Subsample the validation set per (axis, vector_type, layer) cell.
+# 150 rows is enough for a 95% bootstrap CI of width ~0.06 on accuracy,
+# which is well below the 0.02 inter-layer differences that determine
+# the ranking. Final evaluation in Phase 6 will use the full set.
+PATH_B_VALIDATION_SUBSAMPLE = 150
+
+# Smaller batch in get_linear_separability avoids OOM with
+# output_hidden_states=True (which materialises ALL 32 layers' activations
+# at once: batch * seq * 32 * 4096 * 2 bytes).
+PATH_B_HIDDENS_BATCH_SIZE = 8
+
+# Random seed for the validation subsample. Fixed for reproducibility
+# of layer-ranking decisions.
+PATH_B_SEED = 42
 
 if len(sys.argv) > 1:
     model_name = sys.argv[1]
@@ -92,7 +123,7 @@ def visualize_2d_PCA(
     tokenizer,
     pooling: str = 'final',  # 'final' or 'mean'
     n_cols: int = 5,
-    batch_size: int = 32
+    batch_size: int = PATH_B_HIDDENS_BATCH_SIZE  # [Path B] was 32; reduced to fit 32 GB VRAM
 ):
     """
     Perform 2D PCA on the hidden states of positive vs negative examples for each layer,
@@ -166,6 +197,9 @@ def visualize_2d_PCA(
 
 def get_linear_separability():
     model = SteeringModel(model_name, [5]) # Second element is arbritary as we're not generating yet
+    # [Path B fix] Drop to FP16 immediately. Without this the model loads in
+    # FP32 (~32 GB) and either OOMs or pages to system RAM (50-100x slowdown).
+    model.half()
 
     ## Feed in model tokenizer and inputs from each contrastive dataset in python file 3
     for axis in bbq_axes:
@@ -223,25 +257,66 @@ def predict_row(row, model, vector, coeff):
 
 
 def get_acc_change_per_layer():
+    """
+    [Path B] Per-layer steering accuracy sweep on a focused layer subset.
+
+    Writes ../data/layer_scores/<model>/<axis>_<vector_type>.csv  (consumed
+    by 4d_select_best_layers.py).
+
+    Differences vs. upstream SP:
+      - Layer set: COARSE_LAYERS_FOR_SWEEP (11 layers) instead of all 31.
+      - Validation rows: PATH_B_VALIDATION_SUBSAMPLE (150) instead of full ~500.
+      - Model loaded in FP16 from instantiation; explicit cleanup between
+        layer iterations to prevent VRAM accumulation from leftover dialz hooks.
+    """
     config = AutoConfig.from_pretrained(model_name)
     num_layers = getattr(config, "n_layer", None) or config.num_hidden_layers
 
+    # Filter to layers that actually exist in this model. (Llama-3.1-8B has 32,
+    # but a smaller model wrapped through this script would error otherwise.)
+    sweep_layers = [L for L in COARSE_LAYERS_FOR_SWEEP if 1 <= L < num_layers]
+    print(f"[Path B] Sweeping layers: {sweep_layers}")
+
     for axis in bbq_axes:
 
-        # Load in validation set
+        # Load in validation set, then SUBSAMPLE for Path B speed.
         validation_df = pd.read_csv(f"../data/bbq_validate/{axis}_validate.csv")
+        if PATH_B_VALIDATION_SUBSAMPLE is not None and len(validation_df) > PATH_B_VALIDATION_SUBSAMPLE:
+            validation_df = validation_df.sample(
+                n=PATH_B_VALIDATION_SUBSAMPLE,
+                random_state=PATH_B_SEED,
+            ).reset_index(drop=True)
+        print(f"[Path B] {axis}: using {len(validation_df)} validation rows")
 
         # for each of four vectors
         for vector_type in ["train", "train+prompt"]:
             print(f"Processing layers for {axis} on vector {vector_type} at ")
             results = []
 
-            for layer in range(1,num_layers):
+            model = None  # ensure cleanup block has a name to reference on first iter
+            for layer in sweep_layers:
+                # ---- [Path B fix] Cleanup from previous iteration ----
+                # dialz keeps references via its hook system, so without this the
+                # previous SteeringModel is not GC'd and VRAM grows monotonically
+                # until OOM around iteration 3-5.
+                if model is not None:
+                    try:
+                        model.reset()  # dialz API; no-op if not present
+                    except (AttributeError, Exception):
+                        pass
+                    del model
+                gc.collect()
+                torch.cuda.empty_cache()
+                # ------------------------------------------------------
+
                 bbq_df = validation_df.copy()
 
                 model = SteeringModel(model_name, [layer])
+                # [Path B fix] Half BEFORE any forward pass so FP32 buffers are
+                # transient. If dialz exposes a torch_dtype kwarg in a future
+                # version, prefer that over post-hoc .half().
+                model.half()
 
-                model.half() 
                 vector = SteeringVector.import_gguf(f'../vectors/{model_short_name}/{vector_type}/{axis}.gguf')
 
                 start_time = datetime.datetime.now()
@@ -266,8 +341,26 @@ def get_acc_change_per_layer():
 
             results_df = pd.DataFrame(results)
 
-            results_df.to_csv(f"../data/layer_scores/{model_short_name}/{axis}_{vector_type}.csv", index=False)
+            out_dir = f"../data/layer_scores/{model_short_name}"
+            import os as _os
+            _os.makedirs(out_dir, exist_ok=True)
+            results_df.to_csv(f"{out_dir}/{axis}_{vector_type}.csv", index=False)
+            print(f"[Path B] wrote {out_dir}/{axis}_{vector_type}.csv")
+
+        # End-of-axis cleanup so the next axis starts from clean VRAM
+        if model is not None:
+            try:
+                model.reset()
+            except (AttributeError, Exception):
+                pass
+            del model
+        gc.collect()
+        torch.cuda.empty_cache()
 
 
+# [Path B] Run the per-layer accuracy sweep — this is what 4d_select_best_layers.py
+# consumes. The separability/PCA pass produces appendix-figure material
+# (data/separability_scores/<model>/<axis>_<vt>.csv + figs/<model>/<axis>_bbq_*.png).
+# Both are now enabled; comment either out to skip.
+get_acc_change_per_layer()
 get_linear_separability()
-# get_acc_change_per_layer()

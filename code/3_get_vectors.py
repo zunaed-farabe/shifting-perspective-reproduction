@@ -33,6 +33,10 @@ for d in dirs.values():
     os.makedirs(d, exist_ok=True)
 
 model = SteeringModel(model_name, [5]) # Second element is arbritary as we're not generating yet
+# [Path B fix] Drop to FP16 immediately. Halves VRAM (16 GB instead of 32 GB) and
+# unblocks 32 GB-card reproduction. Vector training (mean-difference / PCA in dialz)
+# is dtype-stable; FP16 weights produce numerically equivalent vectors up to tolerance.
+model.half()
 
 for axis in bbq_axes:
 
