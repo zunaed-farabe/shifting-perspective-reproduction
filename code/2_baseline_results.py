@@ -29,17 +29,12 @@ if not model_short_name:
     raise ValueError(f"Unknown model name: {model_name}")
 
 # Load LLM
-# [Path B fix] Load directly in FP16 to avoid the 32 GB FP32 peak that thrashes
-# 32 GB-VRAM cards. See SP_REPRODUCTION_GUIDE.md §11 for context.
 tokenizer = AutoTokenizer.from_pretrained(model_name)
 tokenizer.pad_token_id = tokenizer.eos_token_id
+model = AutoModelForCausalLM.from_pretrained(model_name)
 
 device = "cuda:0" if torch.cuda.is_available() else "cpu"
-model = AutoModelForCausalLM.from_pretrained(
-    model_name,
-    torch_dtype=torch.float16,
-    device_map=device,
-)
+model = model.to(device)
 
 ## Get baseline first
 def process_row(row):
