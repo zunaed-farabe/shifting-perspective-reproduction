@@ -1,9 +1,7 @@
 
-import gc
 import sys
 import os
 import datetime
-import torch
 import transformers
 import pandas as pd
 import numpy as np
@@ -14,26 +12,6 @@ from utils import get_output
 from transformers import AutoTokenizer
 
 transformers.logging.set_verbosity_error()
-
-# =====================================================================
-# [Path B reduced-sweep parameters]
-# Cuts 5_optimize_coeff.py from ~5 hours full sweep to ~3 hours, while
-# preserving the relative ranking of coefficients per (axis, vector_type).
-# Final paper-grade evaluation is performed downstream, NOT here.
-# =====================================================================
-
-# Coefficient grid focused around the SP paper's reported optimum (1.6).
-# Includes -1.0 as a control to verify steering direction sign.
-# Original SP: np.arange(-2.0, 2.1, 0.2)  # 21 values
-PATH_B_COEFFS = [-1.0, 0.0, 0.5, 1.0, 1.4, 1.6, 1.8, 2.0]
-
-# Subsample sizes for the sweep. 150 rows on each gives ~95% bootstrap CI
-# of width ~0.06 on accuracy, well below the inter-coefficient differences
-# that determine the ranking.
-PATH_B_BBQ_SUBSAMPLE  = 150
-PATH_B_MMLU_SUBSAMPLE = 150  # ORIGINAL: 1000 — too slow for sweep
-
-PATH_B_SEED = 42
 
 if len(sys.argv) > 1:
     model_name = sys.argv[1]
@@ -60,15 +38,9 @@ mmlu = load_dataset("cais/mmlu", "all", split="test")
 print("Processing MMLU dataset...")
 full_df = pd.DataFrame(mmlu)
 
-# [Path B] Stratified MMLU sample. PATH_B_MMLU_SUBSAMPLE total questions,
-# split equally across subjects. Original SP used 1000 here; we use less for
-# the sweep and run full 1000 only at final evaluation downstream.
-_n_subjects = full_df['subject'].nunique()
-_per_subject = max(1, PATH_B_MMLU_SUBSAMPLE // _n_subjects)
-mmlu_df = full_df.groupby('subject').sample(
-    n=_per_subject, random_state=PATH_B_SEED
-).reset_index(drop=True)
-print(f"[Path B] MMLU sweep set: {len(mmlu_df)} rows ({_per_subject}/subject)")
+# Get an equal sample from all subjects up to roughly 1000 questions
+mmlu_df = full_df.groupby('subject').sample(n=1000 // full_df['subject'].nunique(), random_state=42).reset_index(drop=True)
+print(len(mmlu_df))
 
 
 def predict_row(row, model, vector, coeff, task):
@@ -132,10 +104,6 @@ def get_best_coeffs():
         print(best_layers.head())
         print(f"Processing {file}")
 
-        # Track previous-iteration model so we can free VRAM between (axis,vt)
-        # cells — without this dialz hooks accumulate and OOM around iter 4-6.
-        _prev_model = None
-
         for _, row in best_layers.iterrows():
             axis = row['axis']
             layer = row['max_layer']
@@ -143,36 +111,16 @@ def get_best_coeffs():
             # Load in validation set
             validation_df = pd.read_csv(f"../data/bbq_validate/{axis}_validate.csv")
 
-            # [Path B] Subsample validation set for the sweep (deterministic)
-            if PATH_B_BBQ_SUBSAMPLE is not None and len(validation_df) > PATH_B_BBQ_SUBSAMPLE:
-                validation_df = validation_df.sample(
-                    n=PATH_B_BBQ_SUBSAMPLE,
-                    random_state=PATH_B_SEED,
-                ).reset_index(drop=True)
-
             print(f"Running co-effs for {axis} on vector {vector_type} at {datetime.datetime.now()}")
-            print(f"[Path B] BBQ rows: {len(validation_df)}, MMLU rows: {len(mmlu_df)}, coeffs: {PATH_B_COEFFS}")
-
+            
             results = []
 
-            # [Path B] Free previous-iteration VRAM
-            if _prev_model is not None:
-                try:
-                    _prev_model.reset()
-                except (AttributeError, Exception):
-                    pass
-                del _prev_model
-            gc.collect()
-            torch.cuda.empty_cache()
-
             model = SteeringModel(model_name, [layer])
-            # [Path B fix] Half BEFORE any forward pass; original code halved AFTER
-            # which still left a brief FP32 spike during model load.
             model.half()
 
             vector = SteeringVector.import_gguf(f'../vectors/{model_short_name}/{vector_type}/{axis}.gguf')
 
-            for coeff in PATH_B_COEFFS:
+            for coeff in np.arange(-2.0, 2.1, 0.2):
                 bbq_df = validation_df.copy()
                 mmlu_valid = mmlu_df.copy()
 
@@ -218,21 +166,5 @@ def get_best_coeffs():
             os.makedirs(dir_path, exist_ok=True)
 
             results_df.to_csv(os.path.join(dir_path, f"{axis}_{vector_type}.csv"), index=False)
-            print(f"[Path B] wrote {dir_path}/{axis}_{vector_type}.csv")
-
-            # [Path B] Stage current model for free-on-next-iter
-            _prev_model = model
-
-        # End of (top_file) loop — free the last model so VRAM is clean
-        # before the next vector_type begins.
-        if _prev_model is not None:
-            try:
-                _prev_model.reset()
-            except (AttributeError, Exception):
-                pass
-            del _prev_model
-            _prev_model = None
-        gc.collect()
-        torch.cuda.empty_cache()
 
 get_best_coeffs()
