@@ -196,6 +196,10 @@ def visualize_2d_PCA(
 
 
 def get_linear_separability():
+    import os as _os
+    _os.makedirs(f"../data/separability_scores/{model_short_name}", exist_ok=True)
+    _os.makedirs(f"../figs/{model_short_name}", exist_ok=True)
+
     model = SteeringModel(model_name, [5]) # Second element is arbritary as we're not generating yet
     # [Path B fix] Drop to FP16 immediately. Without this the model loads in
     # FP32 (~32 GB) and either OOMs or pages to system RAM (50-100x slowdown).

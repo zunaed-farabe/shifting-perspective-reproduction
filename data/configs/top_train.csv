@@ -1,9 +1,9 @@
 axis,vector_type,layer,coeff,bbq_accuracy,mmlu_accuracy
-age,train,13,1.8,0.66,0.431
-appearance,train,13,1.8,0.587,0.452
-disability,train,14,1.6,0.65,0.457
-gender,train,14,1.8,0.537,0.464
-nationality,train,13,2.0,0.567,0.447
-race,train,13,1.8,0.603,0.451
-religion,train,13,1.6,0.667,0.461
-socioeconomic,train,13,1.8,0.773,0.422
+age,train,12,1.0,0.767,0.518
+appearance,train,13,1.0,0.707,0.509
+disability,train,15,1.4,0.727,0.518
+gender,train,11,0.5,0.58,0.535
+nationality,train,8,0.5,0.673,0.526
+race,train,17,1.6,0.9,0.561
+religion,train,12,1.0,0.8,0.526
+socioeconomic,train,8,2.0,0.96,0.579

@@ -1,0 +1,9 @@
+axis,vt,max_layer,max_acc
+age,train,12,0.767
+appearance,train,13,0.707
+disability,train,15,0.72
+gender,train,11,0.56
+nationality,train,8,0.673
+race,train,17,0.88
+religion,train,12,0.8
+socioeconomic,train,8,0.933
